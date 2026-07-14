@@ -56,7 +56,8 @@ jobs:
       - name: Test Flask application and Lambda adapter
         shell: pwsh
         run: |
-          $env:PYTHONPATH = "app"
+          # Test the exact dependency directory that will be shipped to Lambda.
+          $env:PYTHONPATH = ".lambda-package;app"
           python -m unittest discover -s app -p "test_*.py" -v
 
       # The first run uses bootstrap access keys. Once Terraform creates the OIDC
