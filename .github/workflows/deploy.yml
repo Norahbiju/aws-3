@@ -1,0 +1,175 @@
+name: Deploy serverless retail application
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: serverless-retail-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VAR_aws_region: ap-south-1
+  TF_VAR_github_repository: ${{ github.repository }}
+  TF_VAR_github_branch: main
+
+jobs:
+  deploy:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository and provider archive
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: app/requirements.txt
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.12.2"
+          terraform_wrapper: false
+
+      - name: Build Lambda deployment package
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force .lambda-package, build -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path .lambda-package, build | Out-Null
+          python -m pip install --requirement app/requirements.txt --target .lambda-package --disable-pip-version-check --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --only-binary=:all:
+          Copy-Item app/app.py .lambda-package/app.py
+          Copy-Item app/templates .lambda-package/templates -Recurse
+          Copy-Item app/static .lambda-package/static -Recurse
+          Compress-Archive -Path .lambda-package/* -DestinationPath build/lambda.zip -CompressionLevel Optimal
+
+      - name: Test Flask application and Lambda adapter
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "app"
+          python -m unittest discover -s app -p "test_*.py" -v
+
+      - name: Prepare supplied Terraform provider mirror
+        shell: pwsh
+        run: |
+          $result = & pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/prepare-provider.ps1
+          $configLine = $result | Where-Object { $_ -like "TF_CLI_CONFIG_FILE=*" } | Select-Object -Last 1
+          if (-not $configLine) { throw "Provider preparation did not return a CLI config path." }
+          $configLine | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The first run uses bootstrap access keys. Once Terraform creates the OIDC
+      # role, set repository variable AWS_ROLE_ARN and remove those secrets.
+      - name: Authenticate to AWS with OIDC
+        if: ${{ vars.AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-terraform-${{ github.run_id }}
+
+      - name: Authenticate to AWS for first-run bootstrap
+        if: ${{ vars.AWS_ROLE_ARN == '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve and bootstrap Terraform state bucket
+        shell: pwsh
+        env:
+          CONFIGURED_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          $accountId = aws sts get-caller-identity --query Account --output text
+          if ($LASTEXITCODE -ne 0) { throw "AWS authentication failed." }
+
+          if ($env:CONFIGURED_STATE_BUCKET) {
+            $bucket = $env:CONFIGURED_STATE_BUCKET
+          } else {
+            $repoName = ($env:GITHUB_REPOSITORY -split "/")[-1].ToLower() -replace "[^a-z0-9-]", "-"
+            $bucket = "$accountId-$repoName-terraform-state"
+            if ($bucket.Length -gt 63) { $bucket = $bucket.Substring(0, 63).TrimEnd("-") }
+          }
+
+          aws s3api head-bucket --bucket $bucket 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            aws s3api create-bucket --bucket $bucket --region $env:AWS_REGION --create-bucket-configuration LocationConstraint=$env:AWS_REGION
+            if ($LASTEXITCODE -ne 0) { throw "Unable to create state bucket $bucket." }
+            aws s3api put-bucket-versioning --bucket $bucket --versioning-configuration Status=Enabled
+            if ($LASTEXITCODE -ne 0) { throw "Unable to enable state bucket versioning." }
+            aws s3api put-bucket-encryption --bucket $bucket --server-side-encryption-configuration "Rules=[{ApplyServerSideEncryptionByDefault={SSEAlgorithm=AES256},BucketKeyEnabled=true}]"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to enable state bucket encryption." }
+            aws s3api put-public-access-block --bucket $bucket --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            if ($LASTEXITCODE -ne 0) { throw "Unable to block public state bucket access." }
+          }
+
+          "TF_STATE_BUCKET=$bucket" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TF_VAR_terraform_state_bucket_name=$bucket" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Terraform init
+        working-directory: infra
+        shell: pwsh
+        run: |
+          terraform init -backend-config="bucket=$env:TF_STATE_BUCKET" -backend-config="key=serverless-retail/terraform.tfstate" -backend-config="region=$env:AWS_REGION" -backend-config="encrypt=true" -backend-config="use_lockfile=true"
+
+      - name: Resolve GitHub OIDC provider ownership
+        working-directory: infra
+        shell: pwsh
+        run: |
+          $managedAddress = "module.serverless_retail.aws_iam_openid_connect_provider.github[0]"
+          $managedInState = terraform state list 2>$null | Where-Object { $_ -eq $managedAddress }
+
+          if ($managedInState) {
+            "TF_VAR_create_github_oidc_provider=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            $accountId = aws sts get-caller-identity --query Account --output text
+            $providerArn = "arn:aws:iam::${accountId}:oidc-provider/token.actions.githubusercontent.com"
+            aws iam get-open-id-connect-provider --open-id-connect-provider-arn $providerArn *> $null
+            if ($LASTEXITCODE -eq 0) {
+              "TF_VAR_create_github_oidc_provider=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "TF_VAR_github_oidc_provider_arn=$providerArn" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            } else {
+              "TF_VAR_create_github_oidc_provider=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+
+      - name: Terraform fmt
+        working-directory: infra
+        shell: pwsh
+        run: terraform fmt -check -recursive
+
+      - name: Terraform validate
+        working-directory: infra
+        shell: pwsh
+        run: terraform validate
+
+      - name: Terraform plan
+        working-directory: infra
+        shell: pwsh
+        run: terraform plan -out=tfplan -lock-timeout=5m
+
+      - name: Terraform apply
+        working-directory: infra
+        shell: pwsh
+        run: terraform apply -auto-approve -lock-timeout=5m tfplan
+
+      - name: Deployment outputs
+        working-directory: infra
+        shell: pwsh
+        run: |
+          "### Deployment complete" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "Application: $(terraform output -raw application_url)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "GitHub OIDC role: $(terraform output -raw github_actions_role_arn)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append

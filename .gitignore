@@ -1,0 +1,12 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+.lambda-package/
+build/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.terraformrc.local
+provider/registry.terraform.io/
+provider/terraform.rc

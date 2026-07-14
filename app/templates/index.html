@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="A stateless Flask retail demo running on AWS Lambda">
+    <title>Small Hours Supply</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='store.css') }}">
+  </head>
+  <body>
+    <header class="hero">
+      <nav><span class="brand">SMALL HOURS</span><span>Curated daily goods</span></nav>
+      <div class="hero-copy">
+        <p class="eyebrow">THE SUMMER EDIT</p>
+        <h1>Useful things,<br>chosen slowly.</h1>
+        <p>A tiny serverless shopfront for thoughtful everyday objects.</p>
+        <a href="#collection">Explore the collection</a>
+      </div>
+    </header>
+    <main id="collection">
+      <div class="section-title"><p>NEW ARRIVALS</p><h2>Made for the everyday</h2></div>
+      <section class="products">
+        {% for product in products %}
+        <article class="card">
+          <div class="product-art" aria-hidden="true">{{ product.emoji }}</div>
+          <div class="product-copy">
+            <h3>{{ product.name }}</h3>
+            <p>{{ product.description }}</p>
+            <strong>₹{{ "{:,}".format(product.price) }}</strong>
+          </div>
+        </article>
+        {% endfor %}
+      </section>
+    </main>
+    <footer><span>SMALL HOURS SUPPLY</span><span>Stateless by design · Powered by AWS Lambda</span></footer>
+  </body>
+</html>
+
