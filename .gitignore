@@ -8,5 +8,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .terraformrc.local
+.tools/
 provider/registry.terraform.io/
 provider/terraform.rc
