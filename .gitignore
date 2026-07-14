@@ -11,3 +11,4 @@ __pycache__/
 .tools/
 provider/registry.terraform.io/
 provider/terraform.rc
+provider/terraform-provider-aws*.zip

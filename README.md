@@ -20,13 +20,6 @@ OIDC has an unavoidable first-run dependency: GitHub cannot assume a role until 
 - `AWS_SECRET_ACCESS_KEY`
 - `AWS_SESSION_TOKEN` (only when the bootstrap credentials are temporary)
 
-Also ensure Git LFS is installed locally before pushing because the supplied Windows AWS provider archive exceeds GitHub's normal file-size limit:
-
-```powershell
-git lfs install
-git lfs track "provider/*.zip"
-```
-
 Push to `main` or manually run the workflow. It creates/configures an encrypted, versioned S3 state bucket, deploys the application, and prints `github_actions_role_arn` in the job summary.
 
 After the first successful run:
@@ -43,7 +36,7 @@ The workflow safely discovers whether the account-wide GitHub OIDC provider alre
 
 ## Pipeline
 
-Every push to `main` runs on a Windows GitHub-hosted runner so it can use the supplied `windows_amd64` provider without accessing the public Terraform registry. The workflow still builds Linux-compatible Python dependencies for the Lambda runtime, tests the Lambda archive, and then runs:
+Every push to `main` runs on a Windows GitHub-hosted runner. Terraform downloads the exactly pinned AWS provider `6.54.0` during initialization. The workflow builds Linux-compatible Python dependencies for the Lambda runtime, tests the Lambda archive, and then runs:
 
 1. `terraform fmt -check -recursive`
 2. `terraform validate`
@@ -68,7 +61,7 @@ terraform -chdir=infra fmt -check -recursive
 
 `terraform validate` and deployment also require a built `build/lambda.zip`; the GitHub workflow creates it automatically. AWS credentials are required for planning/applying because the module resolves account and region information.
 
-The provider supplied in `provider/` is unpacked into a Terraform filesystem mirror by `scripts/prepare-provider.ps1`. Both local Terraform and GitHub Actions therefore use the pinned provider without downloading it through the Zscaler-affected route.
+The supplied provider in `provider/` and `scripts/prepare-provider.ps1` remain available only for local Windows validation if Zscaler blocks local Terraform Registry access. The provider archive is ignored by Git and is not sent to GitHub Actions.
 
 Application routes:
 
