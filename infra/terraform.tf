@@ -8,7 +8,13 @@ terraform {
     }
   }
 
-  backend "s3" {}
+  backend "s3" {
+    bucket       = "484632959006-aws-3-terraform-state"
+    key          = "serverless-retail/terraform.tfstate"
+    region       = "ap-south-1"
+    encrypt      = true
+    use_lockfile = true
+  }
 }
 
 provider "aws" {
@@ -22,4 +28,3 @@ provider "aws" {
     }
   }
 }
-

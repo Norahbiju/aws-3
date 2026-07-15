@@ -13,14 +13,6 @@ concurrency:
   group: serverless-retail-production
   cancel-in-progress: false
 
-env:
-  AWS_REGION: ap-south-1
-  TF_IN_AUTOMATION: "true"
-  TF_INPUT: "false"
-  TF_VAR_aws_region: ap-south-1
-  TF_VAR_github_repository: ${{ github.repository }}
-  TF_VAR_github_branch: main
-
 jobs:
   deploy:
     runs-on: windows-latest
@@ -60,63 +52,24 @@ jobs:
           $env:PYTHONPATH = ".lambda-package;app"
           python -m unittest discover -s app -p "test_*.py" -v
 
-      # The first run uses bootstrap access keys. Once Terraform creates the OIDC
-      # role, set repository variable AWS_ROLE_ARN and remove those secrets.
+      
       - name: Authenticate to AWS with OIDC
         if: ${{ vars.AWS_ROLE_ARN != '' }}
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: ${{ vars.AWS_REGION }}
           role-session-name: github-terraform-${{ github.run_id }}
 
-      - name: Authenticate to AWS for first-run bootstrap
-        if: ${{ vars.AWS_ROLE_ARN == '' }}
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Resolve and bootstrap Terraform state bucket
-        shell: pwsh
-        env:
-          CONFIGURED_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
-        run: |
-          $accountId = aws sts get-caller-identity --query Account --output text
-          if ($LASTEXITCODE -ne 0) { throw "AWS authentication failed." }
-
-          if ($env:CONFIGURED_STATE_BUCKET) {
-            $bucket = $env:CONFIGURED_STATE_BUCKET
-          } else {
-            $repoName = ($env:GITHUB_REPOSITORY -split "/")[-1].ToLower() -replace "[^a-z0-9-]", "-"
-            $bucket = "$accountId-$repoName-terraform-state"
-            if ($bucket.Length -gt 63) { $bucket = $bucket.Substring(0, 63).TrimEnd("-") }
-          }
-
-          aws s3api head-bucket --bucket $bucket 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            aws s3api create-bucket --bucket $bucket --region $env:AWS_REGION --create-bucket-configuration LocationConstraint=$env:AWS_REGION
-            if ($LASTEXITCODE -ne 0) { throw "Unable to create state bucket $bucket." }
-            aws s3api put-bucket-versioning --bucket $bucket --versioning-configuration Status=Enabled
-            if ($LASTEXITCODE -ne 0) { throw "Unable to enable state bucket versioning." }
-            aws s3api put-bucket-encryption --bucket $bucket --server-side-encryption-configuration "Rules=[{ApplyServerSideEncryptionByDefault={SSEAlgorithm=AES256},BucketKeyEnabled=true}]"
-            if ($LASTEXITCODE -ne 0) { throw "Unable to enable state bucket encryption." }
-            aws s3api put-public-access-block --bucket $bucket --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
-            if ($LASTEXITCODE -ne 0) { throw "Unable to block public state bucket access." }
-          }
-
-          "TF_STATE_BUCKET=$bucket" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TF_VAR_terraform_state_bucket_name=$bucket" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      
 
       - name: Terraform init
         working-directory: infra
         shell: pwsh
-        run: |
-          terraform init -backend-config="bucket=$env:TF_STATE_BUCKET" -backend-config="key=serverless-retail/terraform.tfstate" -backend-config="region=$env:AWS_REGION" -backend-config="encrypt=true" -backend-config="use_lockfile=true"
+        run: terraform init -input=false
 
       - name: Resolve GitHub OIDC provider ownership
+        id: oidc
         working-directory: infra
         shell: pwsh
         run: |
@@ -124,16 +77,18 @@ jobs:
           $managedInState = terraform state list 2>$null | Where-Object { $_ -eq $managedAddress }
 
           if ($managedInState) {
-            "TF_VAR_create_github_oidc_provider=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "create_provider=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "provider_arn=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
             $accountId = aws sts get-caller-identity --query Account --output text
             $providerArn = "arn:aws:iam::${accountId}:oidc-provider/token.actions.githubusercontent.com"
             aws iam get-open-id-connect-provider --open-id-connect-provider-arn $providerArn *> $null
             if ($LASTEXITCODE -eq 0) {
-              "TF_VAR_create_github_oidc_provider=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-              "TF_VAR_github_oidc_provider_arn=$providerArn" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "create_provider=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "provider_arn=$providerArn" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             } else {
-              "TF_VAR_create_github_oidc_provider=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "create_provider=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+              "provider_arn=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             }
           }
 
@@ -150,12 +105,19 @@ jobs:
       - name: Terraform plan
         working-directory: infra
         shell: pwsh
-        run: terraform plan -out=tfplan -lock-timeout=5m
+        run: |
+          terraform plan -input=false -out=tfplan -lock-timeout=5m `
+            -var="aws_region=${{ vars.AWS_REGION }}" `
+            -var="github_repository=${{ github.repository }}" `
+            -var="github_branch=${{ github.ref_name }}" `
+            -var="terraform_state_bucket_name=${{ vars.TF_STATE_BUCKET }}" `
+            -var="create_github_oidc_provider=${{ steps.oidc.outputs.create_provider }}" `
+            -var="github_oidc_provider_arn=${{ steps.oidc.outputs.provider_arn }}"
 
       - name: Terraform apply
         working-directory: infra
         shell: pwsh
-        run: terraform apply -auto-approve -lock-timeout=5m tfplan
+        run: terraform apply -input=false -auto-approve -lock-timeout=5m tfplan
 
       - name: Deployment outputs
         working-directory: infra

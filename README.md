@@ -1,71 +1,68 @@
 # Serverless Flask retail application
 
-A stateless retail storefront implemented as one Flask application and deployed to AWS Lambda behind a public API Gateway HTTP API. There is no database, queue, separate backend, or persistent application state.
-
-## Architecture
+A stateless Python/Flask retail storefront deployed in `ap-south-1` as one AWS Lambda function behind a public API Gateway HTTP API. There is no database, queue, cache, or separate application backend.
 
 ```text
-Internet -> API Gateway HTTP API ($default route) -> AWS Lambda (Flask)
-                                                    -> CloudWatch Logs
-GitHub Actions -> AWS OIDC deployment role -> Terraform -> AWS resources
+Browser / API client
+        |
+        v
+API Gateway HTTP API ($default stage and route)
+        |
+        v
+Lambda: serverless-retail-app
+        |
+        v
+Flask routes, templates, static CSS, in-memory product catalog
 ```
 
-All AWS resources live in the single reusable module at `infra/modules/serverless-retail`; the root `infra/main.tf` only calls that module. The default region is `ap-south-1`.
+GitHub Actions deploys the stack with Terraform using short-lived AWS credentials obtained through GitHub OIDC. All application resources are defined in one module under `infra/modules/serverless-retail`, called once by `infra/main.tf`.
 
-## One-time GitHub/AWS bootstrap
+## Documentation
 
-OIDC has an unavoidable first-run dependency: GitHub cannot assume a role until that role exists. Configure these GitHub Actions secrets for the first workflow run using a short-lived/bootstrap AWS identity that can create IAM, Lambda, API Gateway, CloudWatch Logs, and S3 resources:
+- [Application internals](docs/README-APPLICATION.md)
+- [AWS and Terraform infrastructure](docs/README-INFRASTRUCTURE.md)
+- [IAM permissions and GitHub OIDC](docs/README-IAM-OIDC.md)
+- [Deployment runbook and what was provisioned](docs/README-DEPLOYMENT-RUNBOOK.md)
+- [AWS Console provisioning walkthrough](docs/README-AWS-CONSOLE.md)
 
-- `AWS_ACCESS_KEY_ID`
-- `AWS_SECRET_ACCESS_KEY`
-- `AWS_SESSION_TOKEN` (only when the bootstrap credentials are temporary)
+## Current deployment
 
-Push to `main` or manually run the workflow. It creates/configures an encrypted, versioned S3 state bucket, deploys the application, and prints `github_actions_role_arn` in the job summary.
+| Item | Value |
+|---|---|
+| AWS account | `484632959006` |
+| Region | `ap-south-1` |
+| Application URL | `https://ntl5m6hlia.execute-api.ap-south-1.amazonaws.com` |
+| Lambda | `serverless-retail-app` |
+| API Gateway API ID | `ntl5m6hlia` |
+| GitHub deployment role | `serverless-retail-github-actions` |
+| Terraform state bucket | `484632959006-aws-3-terraform-state` |
+| GitHub repository | `Norahbiju/aws-3` |
 
-After the first successful run:
+## Application routes
 
-1. Create a GitHub repository variable named `AWS_ROLE_ARN` with the printed role ARN.
-2. Remove the bootstrap AWS access-key secrets.
-3. Run the workflow again to confirm keyless OIDC authentication.
+| Route | Response |
+|---|---|
+| `/` | Retail storefront HTML |
+| `/health` | Service health JSON |
+| `/api/products` | Complete in-memory catalog JSON |
+| `/api/products/{id}` | One product or HTTP 404 |
 
-Optional repository variable:
-
-- `TF_STATE_BUCKET`: use a pre-existing state bucket instead of the deterministic account/repository name.
-
-The workflow safely discovers whether the account-wide GitHub OIDC provider already exists. It reuses an external provider, but continues managing one already recorded in this Terraform state, avoiding both create conflicts and accidental deletion.
-
-## Pipeline
-
-Every push to `main` runs on a Windows GitHub-hosted runner. Terraform downloads the exactly pinned AWS provider `6.54.0` during initialization. The workflow builds Linux-compatible Python dependencies for the Lambda runtime, tests the Lambda archive, and then runs:
-
-1. `terraform fmt -check -recursive`
-2. `terraform validate`
-3. `terraform plan`
-4. `terraform apply`
-
-State locking uses Terraform's native S3 lock file (`use_lockfile=true`), and workflow concurrency prevents overlapping production deployments.
-
-## Local checks
-
-On Windows with Terraform and Python 3.12 installed:
+Test the live application from PowerShell:
 
 ```powershell
-python -m pip install -r app/requirements.txt
-$env:PYTHONPATH = "app"
-python -m unittest discover -s app -p "test_*.py" -v
-
-./scripts/prepare-provider.ps1
-$env:TF_CLI_CONFIG_FILE = (Resolve-Path provider/terraform.rc)
-terraform -chdir=infra fmt -check -recursive
+$url = "https://ntl5m6hlia.execute-api.ap-south-1.amazonaws.com"
+Invoke-RestMethod "$url/health"
+Invoke-RestMethod "$url/api/products"
 ```
 
-`terraform validate` and deployment also require a built `build/lambda.zip`; the GitHub workflow creates it automatically. AWS credentials are required for planning/applying because the module resolves account and region information.
+## Normal deployment
 
-The supplied provider in `provider/` and `scripts/prepare-provider.ps1` remain available only for local Windows validation if Zscaler blocks local Terraform Registry access. The provider archive is ignored by Git and is not sent to GitHub Actions.
+After the one-time bootstrap, a push to `main` performs build, test, `terraform fmt`, `validate`, `plan`, and `apply` using OIDC. No permanent AWS access keys remain in GitHub.
 
-Application routes:
+```powershell
+git add .
+git commit -m "Describe the change"
+git push origin main
+```
 
-- `/` — storefront HTML
-- `/api/products` — product catalog JSON
-- `/api/products/{id}` — individual product JSON
-- `/health` — health check JSON
+The supplied Windows provider archive is ignored by Git. It is only an optional local fallback for Zscaler-constrained validation through `scripts/prepare-provider.ps1`; the GitHub-hosted runner downloads the pinned provider during `terraform init`.
